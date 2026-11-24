@@ -32,13 +32,51 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include "xgc2_math/scene/surface_sampling.hpp"
+#include "xgc2_math/scene/shape_table.hpp"
 
 namespace xgc2_math::scene {
+
+enum class ScanFrame { BodyAttached, WorldAligned };
+
+inline ScanFrame parseScanFrame(std::string_view name) {
+    if (name == "body_attached") return ScanFrame::BodyAttached;
+    if (name == "world_aligned") return ScanFrame::WorldAligned;
+    throw std::invalid_argument("scan frame must be body_attached or world_aligned");
+}
+
+inline const char* scanFrameName(ScanFrame frame) {
+    return frame == ScanFrame::WorldAligned ? "world_aligned" : "body_attached";
+}
+
+namespace detail {
+struct WorldAxes {
+    Eigen::Vector3d toWorld(const Eigen::Vector3d& v) const { return v; }
+    Eigen::Vector3d toLocal(const Eigen::Vector3d& v) const { return v; }
+    Eigen::Vector3d forward() const { return Eigen::Vector3d::UnitX(); }
+};
+struct BodyAxes {
+    Eigen::Matrix3d rotation;
+    Eigen::Vector3d toWorld(const Eigen::Vector3d& v) const { return rotation * v; }
+    Eigen::Vector3d toLocal(const Eigen::Vector3d& v) const { return rotation.transpose() * v; }
+    Eigen::Vector3d forward() const { return rotation.col(0); }
+};
+} // namespace detail
+
+// Dispatch once per observation so world-aligned hot loops contain no rotation.
+template <class F>
+void withScanAxes(ScanFrame frame, const Eigen::Quaterniond& attitude, F&& scan) {
+    if (frame == ScanFrame::WorldAligned)
+        scan(detail::WorldAxes{});
+    else
+        scan(detail::BodyAxes{detail::rotationOf(attitude)});
+}
 
 struct SensorConfig {
     enum Mode { kRaycast, kPenetrating, kDepthFrustum };
@@ -62,6 +100,7 @@ struct SensorConfig {
     int width = 160;
     int height = 120;
     double fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0; // pixels; 0 = derive
+    ScanFrame scan_frame = ScanFrame::BodyAttached;
 };
 
 // Checks a configuration and fills the derived kDepthFrustum intrinsics (fx, fy, cx, cy that are 0). Throws
@@ -146,6 +185,35 @@ struct BeamScan {
 
     std::size_t size() const { return range.size(); }
     Eigen::Vector3d point(std::size_t i) const { return origin + range[i] * direction[i]; }
+    void reserve(std::size_t n) {
+        direction.reserve(n);
+        range.reserve(n);
+        hit.reserve(n);
+        vehicle_id.reserve(n);
+    }
+    void append(const Eigen::Vector3d& d, double distance, bool returned, int id) {
+        direction.push_back(d);
+        range.push_back(distance);
+        hit.push_back(returned);
+        vehicle_id.push_back(id);
+    }
+    // A penetrating observation records each return in cloud order. The segment
+    // to a hidden surface can cross occupied space.
+    void push(const Eigen::Vector3d& p, int id) {
+        const Eigen::Vector3d delta = p - origin;
+        const double distance = delta.norm();
+        append(delta / distance, distance, true, id);
+    }
+    void packInto(std::vector<std::uint8_t>& bytes) const {
+        bytes.resize(size() * 36);
+        const float x = origin.x(), y = origin.y(), z = origin.z();
+        for (std::size_t i = 0; i < size(); ++i) {
+            const auto& d = direction[i];
+            const float fields[] = {x, y, z, float(d.x()), float(d.y()), float(d.z()), float(range[i]), float(hit[i])};
+            std::memcpy(bytes.data() + 36 * i, fields, sizeof fields);
+            std::memcpy(bytes.data() + 36 * i + 32, &vehicle_id[i], sizeof(std::int32_t));
+        }
+    }
     void clear() {
         direction.clear();
         range.clear();

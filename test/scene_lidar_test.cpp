@@ -434,14 +434,9 @@ void beamRecords() {
         require(reused.size() == beams.size() && reused.range.capacity() >= beams.size(), "records are overwritten");
     }
     WorldLidar penetrating(lidar32(SensorConfig::kPenetrating));
-    bool threw = false;
-    try {
-        penetrating.scanWithBeams(Eigen::Vector3d::Zero(), kIdentity);
-    } catch (const std::logic_error&) {
-        threw = true;
-    }
-    require(threw, "a penetrating sensor has no beams");
-    require(penetrating.beamCount() == 0, "no beams");
+    require(penetrating.scanWithBeams(Eigen::Vector3d::Zero(), kIdentity).size() == 0,
+            "an empty scene emits no penetrating returns");
+    require(penetrating.beamCount() == 0, "penetrating has no fixed grid");
 }
 
 void depthFrustum() {
@@ -801,6 +796,66 @@ void penetratingBruteForce() {
     require(mismatches == 0,
             std::to_string(mismatches) + " of " + std::to_string(scans) + " scans differ from the plain loop");
     require(points > 10000, "enough points compared");
+}
+
+void scanFrameMatrix() {
+    const Eigen::Vector3d origin{1.25, -0.5, 0.75};
+    const auto sphere = Obstacle::sphere(origin, 4.0);
+    const auto hidden = Obstacle::sphere(origin, 6.0);
+    Cases cases;
+    require(SensorConfig{}.scan_frame == ScanFrame::BodyAttached, "legacy scan frame");
+    for (auto mode : {SensorConfig::kRaycast, SensorConfig::kPenetrating}) {
+        for (auto frame : {ScanFrame::WorldAligned, ScanFrame::BodyAttached}) {
+            SensorConfig c;
+            c.mode = mode;
+            c.scan_frame = frame;
+            c.h_fov_deg = 105;
+            c.v_fov_deg = 62;
+            c.h_res = 19;
+            c.v_res = 9;
+            c.surface_spacing = .32;
+            c.penetrating_keep_buried = true;
+            c.penetrating_heading_crop = true;
+            WorldLidar scanner(c);
+            scanner.setScene({sphere, hidden});
+            for (int trial = 0; trial < 6; ++trial) {
+                const auto q = cases.rotation();
+                const auto effective = frame == ScanFrame::WorldAligned ? kIdentity : q;
+                BeamScan scan;
+                std::vector<uint8_t> points, paired;
+                scanner.scanInto(origin, q, {}, true, &points);
+                scanner.scanBeamsInto(origin, q, {}, &scan, true, &paired);
+                require(!points.empty() && paired == points, "paired cloud bytes");
+                if (mode == SensorConfig::kPenetrating) {
+                    const auto expected = bruteForcePenetrating(scanner, origin, effective, {}, 0);
+                    require(scan.size() == expected.size(), "all penetrating returns");
+                    for (std::size_t i = 0; i < expected.size(); ++i) {
+                        const Eigen::Vector3d v = expected[i].point - origin;
+                        require(scan.hit[i] && scan.direction[i] == v / v.norm() && scan.range[i] == v.norm(),
+                                "ordered penetrating direction and range");
+                    }
+                } else {
+                    const auto& local = scanner.beamPattern()->directions();
+                    require(scan.size() == local.size(), "all grid rays");
+                    for (std::size_t i = 0; i < local.size(); ++i) {
+                        const Eigen::Vector3d d = effective * local[i];
+                        require(scan.hit[i] && (scan.direction[i] - d).norm() < 2e-15, "rotated ray direction");
+                        near(scan.range[i], 4., 2e-14, "nearest concentric sphere");
+                    }
+                }
+                if (frame == ScanFrame::WorldAligned) {
+                    BeamScan identity;
+                    scanner.scanBeamsInto(origin, kIdentity, {}, &identity, true, &paired);
+                    require(paired == points && identity.hit == scan.hit && identity.vehicle_id == scan.vehicle_id &&
+                            std::memcmp(identity.range.data(), scan.range.data(), scan.size()*sizeof(double)) == 0,
+                            "bit-exact aligned payload and ranges");
+                    for (std::size_t i = 0; i < scan.size(); ++i)
+                        require(std::memcmp(identity.direction[i].data(), scan.direction[i].data(), 3*sizeof(double)) == 0,
+                                "bit-exact aligned double directions");
+                }
+            }
+        }
+    }
 }
 
 void packedCloud() {
@@ -1221,7 +1276,7 @@ int main(int argc, char** argv) {
         const char* name;
         void (*run)();
     };
-    const std::array<Test, 17> tests{{
+    const std::array<Test, 18> tests{{
         {"raycast_occlusion", raycastOcclusion},
         {"penetrating_back_faces", penetratingBackFaces},
         {"on_surface_and_in_range", onSurfaceAndInRange},
@@ -1233,6 +1288,7 @@ int main(int argc, char** argv) {
         {"heading_crop", headingCrop},
         {"vehicle_bodies", vehicleBodies},
         {"shared_scene_index", sharedSceneIndex},
+        {"scan_frame_matrix", scanFrameMatrix},
         {"penetrating_brute_force", penetratingBruteForce},
         {"packed_cloud", packedCloud},
         {"fleet_threads", fleetThreads},

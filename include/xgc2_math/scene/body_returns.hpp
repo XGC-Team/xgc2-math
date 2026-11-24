@@ -45,26 +45,27 @@ void sampleBodyReturns(const SensorConfig& config, const Eigen::Vector3d& positi
     if (bodies.empty())
         return;
     validateBodyReturns(bodies);
-    const auto rotation = detail::rotationOf(attitude);
     const FieldOfView fov(config.h_fov_deg, config.v_fov_deg);
     const HeadingCrop crop(config.penetrating_heading_crop, config.heading_cos_min, config.vertical_slab_tan,
                            config.range);
     const double maximum = config.range * config.range;
     const double minimum = config.min_range * config.min_range;
-    for (const auto& body : bodies) {
-        if ((body.position - position).norm() - body.radius > config.range)
-            continue;
-        const int count = detail::sphereSampleCount(body.radius, config.surface_spacing);
-        for (int i = 0; i < count; ++i) {
-            const Eigen::Vector3d point = body.position + body.radius * detail::fibonacciPoint(i, count);
-            const Eigen::Vector3d offset = point - position;
-            const double squared = offset.squaredNorm();
-            if (squared == 0 || squared > maximum || squared < minimum ||
-                !fov.contains(rotation.transpose() * offset) || !crop.contains(offset, rotation.col(0)))
+    withScanAxes(config.scan_frame, attitude, [&](const auto& axes) {
+        for (const auto& body : bodies) {
+            if ((body.position - position).norm() - body.radius > config.range)
                 continue;
-            sink.push(point, body.id);
+            const int count = detail::sphereSampleCount(body.radius, config.surface_spacing);
+            for (int i = 0; i < count; ++i) {
+                const Eigen::Vector3d point = body.position + body.radius * detail::fibonacciPoint(i, count);
+                const Eigen::Vector3d offset = point - position;
+                const double squared = offset.squaredNorm();
+                if (squared == 0 || squared > maximum || squared < minimum ||
+                    !fov.contains(axes.toLocal(offset)) || !crop.contains(offset, axes.forward()))
+                    continue;
+                sink.push(point, body.id);
+            }
         }
-    }
+    });
 }
 
 // Merge into an existing static BeamScan, including its no-hit rays. Never
@@ -149,7 +150,6 @@ inline void mergeGpuBodyCloud(const SensorConfig& config, const Eigen::Vector3d&
         work.local_directions = gpuBodyBeamPattern(config);
         work.pattern_config = config;
     }
-    const auto rotation = detail::rotationOf(attitude);
     auto& scan = work.scan;
     scan.origin = position;
     const auto count = work.local_directions.size();
@@ -158,31 +158,33 @@ inline void mergeGpuBodyCloud(const SensorConfig& config, const Eigen::Vector3d&
     scan.hit.assign(count, 0);
     scan.vehicle_id.assign(count, -1);
     work.static_indices.assign(count, -1);
-    for (std::size_t i = 0; i < count; ++i)
-        scan.direction[i] = rotation * work.local_directions[i];
-    const double horizontal = config.h_fov_deg * detail::kPi / (180 * config.h_res);
-    const double vertical = config.v_fov_deg * detail::kPi / (180 * config.v_res);
-    for (std::size_t i = 0; i < static_points.size(); ++i) {
-        const Eigen::Vector3d offset = rotation.transpose() * (static_points[i].point - position);
-        const double distance = offset.norm();
-        if (!(distance > 0) || !std::isfinite(distance))
-            continue;
-        long column = std::lround(0.5 * config.h_res - std::atan2(offset.y(), offset.x()) / horizontal);
-        const long row =
-            std::lround(0.5 * config.v_res - std::atan2(offset.z(), std::hypot(offset.x(), offset.y())) / vertical);
-        if (config.h_fov_deg == 360)
-            column = (column % config.h_res + config.h_res) % config.h_res;
-        if (column < 0 || column >= config.h_res || row < 0 || row >= config.v_res)
-            continue;
-        const auto at =
-            static_cast<std::size_t>(row) * static_cast<std::size_t>(config.h_res) + static_cast<std::size_t>(column);
-        if (!scan.hit[at] || distance < scan.range[at]) {
-            scan.range[at] = distance;
-            scan.hit[at] = 1;
-            scan.vehicle_id[at] = static_points[i].vehicle_id;
-            work.static_indices[at] = int(i);
+    withScanAxes(config.scan_frame, attitude, [&](const auto& axes) {
+        for (std::size_t i = 0; i < count; ++i)
+            scan.direction[i] = axes.toWorld(work.local_directions[i]);
+        const double horizontal = config.h_fov_deg * detail::kPi / (180 * config.h_res);
+        const double vertical = config.v_fov_deg * detail::kPi / (180 * config.v_res);
+        for (std::size_t i = 0; i < static_points.size(); ++i) {
+            const Eigen::Vector3d offset = axes.toLocal(static_points[i].point - position);
+            const double distance = offset.norm();
+            if (!(distance > 0) || !std::isfinite(distance))
+                continue;
+            long column = std::lround(0.5 * config.h_res - std::atan2(offset.y(), offset.x()) / horizontal);
+            const long row =
+                std::lround(0.5 * config.v_res - std::atan2(offset.z(), std::hypot(offset.x(), offset.y())) / vertical);
+            if (config.h_fov_deg == 360)
+                column = (column % config.h_res + config.h_res) % config.h_res;
+            if (column < 0 || column >= config.h_res || row < 0 || row >= config.v_res)
+                continue;
+            const auto at =
+                static_cast<std::size_t>(row) * static_cast<std::size_t>(config.h_res) + static_cast<std::size_t>(column);
+            if (!scan.hit[at] || distance < scan.range[at]) {
+                scan.range[at] = distance;
+                scan.hit[at] = 1;
+                scan.vehicle_id[at] = static_points[i].vehicle_id;
+                work.static_indices[at] = int(i);
+            }
         }
-    }
+    });
     mergeBodyRays(config, bodies, &scan);
     output->reserve(count);
     for (std::size_t i = 0; i < count; ++i) {

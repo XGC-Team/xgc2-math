@@ -130,7 +130,7 @@ class WorldLidar {
     const SensorConfig& config() const { return config_; }
     const std::shared_ptr<const BeamPattern>& beamPattern() const { return pattern_; }
     std::size_t obstacleCount() const { return scene_->obstacleCount(); }
-    // Beams of one scan; kPenetrating has none.
+    // Fixed pattern size; kPenetrating has a variable number of returns and no fixed grid.
     std::size_t beamCount() const { return pattern_->size(); }
 
     // ---- scans ------------------------------------------------------------------------------------------------
@@ -144,19 +144,19 @@ class WorldLidar {
     template <class Sink>
     void scanTo(const Eigen::Vector3d& position, const Eigen::Quaterniond& attitude,
                 const std::vector<VehicleBody>& others, Sink& sink) {
-        const Eigen::Matrix3d rotation = beginScan(position, attitude, others);
-        const std::uint64_t index = scan_index_++;
-        if (config_.mode == SensorConfig::kPenetrating) {
-            samplePenetrating(position, rotation, index, others, sink);
-            return;
-        }
-        sink.reserve(pattern_->size());
-        traceBeams(position, rotation, index, others,
-                   [&](const Eigen::Vector3d& direction, bool hit, double range, int vehicle) {
-                       if (hit) {
-                           sink.push(position + range * direction, vehicle);
-                       }
-                   });
+        validateScan(position, others);
+        withScanAxes(config_.scan_frame, attitude, [&](const auto& axes) {
+            const auto index = scan_index_++;
+            if (config_.mode == SensorConfig::kPenetrating) {
+                samplePenetrating(position, axes, index, others, sink);
+                return;
+            }
+            sink.reserve(pattern_->size());
+            traceBeams(position, axes, index, others,
+                       [&](const Eigen::Vector3d& direction, bool hit, double range, int vehicle) {
+                           if (hit) sink.push(position + range * direction, vehicle);
+                       });
+        });
     }
 
     // The points of one scan written straight into `data` as the records of a sensor_msgs/PointCloud2: float32 x y z
@@ -183,32 +183,42 @@ class WorldLidar {
         scanTo(position, attitude, others, sink);
     }
 
-    // Per-beam records of one kRaycast / kDepthFrustum scan, replacing the contents of `out`. The hits of this call
-    // are exactly the points scanTo() delivers for the same scan index. Throws std::logic_error in kPenetrating, which
-    // has no beams.
+    // Raycast/depth emit every pattern ray, including misses. Penetrating
+    // emits one hit per sampled point. Optional packed points retain the exact
+    // sampled coordinates and share the same traversal and noise sequence.
     void scanBeamsInto(const Eigen::Vector3d& position, const Eigen::Quaterniond& attitude,
-                       const std::vector<VehicleBody>& others, BeamScan* out) {
-        if (out == nullptr) {
-            throw std::invalid_argument("null beam buffer");
-        }
-        if (config_.mode == SensorConfig::kPenetrating) {
-            throw std::logic_error("scanBeamsInto: kPenetrating has no beams");
-        }
-        const Eigen::Matrix3d rotation = beginScan(position, attitude, others);
-        const std::uint64_t index = scan_index_++;
-        out->clear();
-        out->origin = position;
-        out->direction.reserve(pattern_->size());
-        out->range.reserve(pattern_->size());
-        out->vehicle_id.reserve(pattern_->size());
-        out->hit.reserve(pattern_->size());
-        traceBeams(position, rotation, index, others,
-                   [&](const Eigen::Vector3d& direction, bool hit, double range, int vehicle) {
-                       out->direction.push_back(direction);
-                       out->range.push_back(range);
-                       out->vehicle_id.push_back(vehicle);
-                       out->hit.push_back(hit ? 1 : 0);
-                   });
+                       const std::vector<VehicleBody>& others, BeamScan* out,
+                       bool with_id = false, std::vector<std::uint8_t>* points = nullptr) {
+        if (!out) throw std::invalid_argument("null beam buffer");
+        validateScan(position, others);
+        withScanAxes(config_.scan_frame, attitude, [&](const auto& axes) {
+            out->clear();
+            out->origin = position;
+            const auto index = scan_index_++;
+            detail::PackedCloudSink cloud(points, with_id);
+            if (config_.mode == SensorConfig::kPenetrating) {
+                if (points) {
+                    struct Both {
+                        BeamScan& beams;
+                        detail::PackedCloudSink& cloud;
+                        void reserve(std::size_t n) { beams.reserve(n); cloud.reserve(n); }
+                        void push(const Eigen::Vector3d& p, int id) { beams.push(p, id); cloud.push(p, id); }
+                    } both{*out, cloud};
+                    samplePenetrating(position, axes, index, others, both);
+                } else {
+                    samplePenetrating(position, axes, index, others, *out);
+                }
+            } else {
+                out->reserve(pattern_->size());
+                if (points) cloud.reserve(pattern_->size());
+                traceBeams(position, axes, index, others,
+                           [&](const Eigen::Vector3d& direction, bool hit, double range, int id) {
+                               out->append(direction, range, hit, id);
+                               if (points && hit) cloud.push(position + range * direction, id);
+                           });
+            }
+            if (points) cloud.finish();
+        });
     }
 
     // Allocating conveniences of the scans above.
@@ -264,9 +274,7 @@ class WorldLidar {
   private:
     static int bodySampleCount(double radius, double spacing) { return detail::sphereSampleCount(radius, spacing); }
 
-    // Validates a scan request and returns the unit rotation matrix of the attitude.
-    static Eigen::Matrix3d beginScan(const Eigen::Vector3d& position, const Eigen::Quaterniond& attitude,
-                                     const std::vector<VehicleBody>& others) {
+    static void validateScan(const Eigen::Vector3d& position, const std::vector<VehicleBody>& others) {
         if (!position.allFinite()) {
             throw std::invalid_argument("non-finite sensor position");
         }
@@ -275,12 +283,11 @@ class WorldLidar {
                 throw std::invalid_argument("invalid vehicle body");
             }
         }
-        return detail::rotationOf(attitude);
     }
 
     // Casts every beam of the pattern. sink(direction, hit, range, vehicle) receives them in beam order.
-    template <class BeamSink>
-    void traceBeams(const Eigen::Vector3d& position, const Eigen::Matrix3d& rotation, std::uint64_t scan_index,
+    template <class Axes, class BeamSink>
+    void traceBeams(const Eigen::Vector3d& position, const Axes& axes, std::uint64_t scan_index,
                     const std::vector<VehicleBody>& others, BeamSink&& sink) {
         const double range = config_.range;
         const bool noisy = config_.noise_std > 0.0;
@@ -295,7 +302,7 @@ class WorldLidar {
         }
         const LidarScene& map = *scene_;
         for (const Eigen::Vector3d& local : pattern_->directions()) {
-            const Eigen::Vector3d d = rotation * local;
+            const Eigen::Vector3d d = axes.toWorld(local);
             double t = map.closest(position, d, range);
             int vehicle = -1;
             for (const VehicleBody* b : near_) {
@@ -326,8 +333,8 @@ class WorldLidar {
     // kPenetrating: every sample of the scene in scene order, then every vehicle-body sample, kept when it lies in
     // (0, range], at or beyond min_range, inside the field of view and the heading crop, with seeded range noise drawn
     // per kept sample in that order.
-    template <class Sink>
-    void samplePenetrating(const Eigen::Vector3d& position, const Eigen::Matrix3d& rotation, std::uint64_t scan_index,
+    template <class Axes, class Sink>
+    void samplePenetrating(const Eigen::Vector3d& position, const Axes& axes, std::uint64_t scan_index,
                            const std::vector<VehicleBody>& others, Sink& sink) {
         const double range = config_.range;
         const double r2 = range * range;
@@ -336,8 +343,7 @@ class WorldLidar {
         if (noisy) {
             noise_.reseed(config_.seed, scan_index, config_.noise_std);
         }
-        const Eigen::Matrix3d to_sensor = rotation.transpose();
-        const Eigen::Vector3d body_x = rotation.col(0);
+        const Eigen::Vector3d body_x = axes.forward();
         const bool limited = field_of_view_.limited();
         const auto consider = [&](const Eigen::Vector3d& p, int vehicle) {
             const Eigen::Vector3d v = p - position;
@@ -345,7 +351,7 @@ class WorldLidar {
             if (d2 > r2 || d2 == 0.0 || d2 < rmin2) {
                 return;
             }
-            if (limited && !field_of_view_.contains(to_sensor * v)) {
+            if (limited && !field_of_view_.contains(axes.toLocal(v))) {
                 return;
             }
             if (!crop_.contains(v, body_x)) {

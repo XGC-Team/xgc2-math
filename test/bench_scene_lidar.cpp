@@ -2,7 +2,7 @@
 // simulator does the work (scan, then the PointCloud2 float32 x y z records). Not a test; run it by hand:
 //
 //   bench_scene_lidar [--parts FILE] [--robots N] [--ticks T] [--mode penetrating|raycast]
-//                     [--path tagged|into] [--moving K] [--seed S]
+//                     [--frame body_attached|world_aligned] [--path tagged|into|beams] [--moving K] [--seed S]
 //
 // Without --parts the scene is a synthetic stand-in for the native Swarm-Formation forest (60 pillars, 20 rings of 126
 // thin capsules: 2580 parts). --parts reads one part per line, as written by
@@ -159,7 +159,7 @@ void pack(const std::vector<TaggedPoint>& points, std::vector<std::uint8_t>* dat
 }
 
 int run(int argc, char** argv) {
-    std::string parts, mode = "penetrating", path = "tagged";
+    std::string parts, mode = "penetrating", path = "tagged", frame;
     int robots = 7, ticks = 40, moving = 0;
     unsigned seed = 7;
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -172,6 +172,8 @@ int run(int argc, char** argv) {
             ticks = std::max(1, std::atoi(value.c_str()));
         } else if (key == "--mode") {
             mode = value;
+        } else if (key == "--frame") {
+            frame = value;
         } else if (key == "--moving") {
             moving = std::max(0, std::atoi(value.c_str()));
         } else if (key == "--path") {
@@ -225,9 +227,16 @@ int run(int argc, char** argv) {
     }
 
     SensorConfig config;
+    // Keep the historical identity benchmark when --frame is absent.
+    Eigen::Quaterniond attitude = Eigen::Quaterniond::Identity();
+    if (!frame.empty()) {
+        config.scan_frame = xgc2_math::scene::parseScanFrame(frame);
+        attitude = Eigen::AngleAxisd(.53, Eigen::Vector3d::UnitZ()) * Eigen::AngleAxisd(-.31, Eigen::Vector3d::UnitY()) *
+                   Eigen::AngleAxisd(.27, Eigen::Vector3d::UnitX());
+    }
     config.range = 8.0;
     config.h_fov_deg = 360.0;
-    config.v_fov_deg = 180.0;
+    config.v_fov_deg = frame.empty() ? 180.0 : 75.0;
     config.surface_spacing = 0.1;
     if (mode == "penetrating") {
         config.mode = SensorConfig::kPenetrating;
@@ -240,8 +249,8 @@ int run(int argc, char** argv) {
         std::fprintf(stderr, "--mode must be penetrating or raycast\n");
         return 2;
     }
-    if (path != "tagged" && path != "into") {
-        std::fprintf(stderr, "--path must be tagged or into\n");
+    if (path != "tagged" && path != "into" && path != "beams") {
+        std::fprintf(stderr, "--path must be tagged, into or beams\n");
         return 2;
     }
     auto scene = std::make_shared<const LidarScene>(obstacles, config.surface_spacing, config.penetrating_keep_buried);
@@ -255,6 +264,7 @@ int run(int argc, char** argv) {
         start.emplace_back(-16.0 + 30.0 * (column + 0.5) / side, -7.0 + 14.0 * (row + 0.5) / side, 0.5);
     }
     std::vector<std::vector<std::uint8_t>> clouds(static_cast<std::size_t>(robots));
+    std::vector<xgc2_math::scene::BeamScan> beams(robots);
     std::vector<double> tick_ms, tick_cpu;
     double points = 0.0;
     Fnv checksum;
@@ -263,10 +273,12 @@ int run(int argc, char** argv) {
         const double cpu_start = cpuMs();
         for (std::size_t i = 0; i < clouds.size(); ++i) {
             const Eigen::Vector3d p = start[i] + Eigen::Vector3d(0.075 * t, 0.0, 0.0);
-            if (path == "into") {
-                fleet[i]->scanInto(p, Eigen::Quaterniond::Identity(), {}, false, &clouds[i]);
+            if (path == "beams") {
+                fleet[i]->scanBeamsInto(p, attitude, {}, &beams[i], false, &clouds[i]);
+            } else if (path == "into") {
+                fleet[i]->scanInto(p, attitude, {}, false, &clouds[i]);
             } else {
-                pack(fleet[i]->scanTagged(p, Eigen::Quaterniond::Identity(), {}), &clouds[i]);
+                pack(fleet[i]->scanTagged(p, attitude, {}), &clouds[i]);
             }
         }
         tick_cpu.push_back(cpuMs() - cpu_start);
@@ -279,6 +291,7 @@ int run(int argc, char** argv) {
     std::vector<double> sorted = tick_ms;
     std::sort(sorted.begin(), sorted.end());
     const double mean = std::accumulate(tick_ms.begin(), tick_ms.end(), 0.0) / static_cast<double>(tick_ms.size());
+    if (!frame.empty()) std::printf("%s ", frame.c_str());
     std::printf("%s via %s, %d robots, %d ticks: tick wall mean %.2f p50 %.2f p95 %.2f ms, cpu p50 %.2f ms "
                 "(%.3f ms/scan), %.0f points/scan, checksum %016llx\n",
                 mode.c_str(), path.c_str(), robots, ticks, mean, sorted[sorted.size() / 2],

@@ -25,6 +25,11 @@ scene = std::make_shared<const LidarScene>(obstacles, 0.1, false, *scene);
 lidar.setScene(scene);
 ```
 
+`SensorConfig::scan_frame` selects `ScanFrame::BodyAttached` (default) or
+`ScanFrame::WorldAligned` for all modes. Both points and beam directions use
+world coordinates. A penetrating scan emits hit records in sample order,
+including occluded surfaces. Its ray segments may cross occupied space.
+
 A penetrating sensor takes only scenes built with its own `surface_spacing` and `penetrating_keep_buried`.
 
 ## Contents
@@ -96,7 +101,7 @@ Deliberate differences from the old API:
 | `Pose` | `xgc2_math::Pose3` |
 | `scanWithBeams()` returns `std::vector<Beam>` | `BeamScan`, parallel arrays and one shared origin; `scanBeamsInto()` reuses it |
 | `scan*()` const, sensor callable from several threads | non-const, one sensor per thread |
-| `beamCount()` of a penetrating sensor is `h_res * v_res` | 0, such a sensor has no beams |
+| `beamCount()` of a penetrating sensor is `h_res * v_res` | 0 fixed directions; the scan emits one beam record per returned sample |
 | a geometry type `capsule` of Gazebo obstacle truth is refused | radius `scale.x`, full length `scale.z` |
 
 ## Benchmark

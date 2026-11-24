@@ -188,7 +188,7 @@ if(XGC2_MATH_BUILD_TESTING)
       bvh_build_and_refit bvh_degenerate_scenes sample_index scene_rebuild scene_map_layout)
     xgc2_math_property_tests(scene_lidar_test scene
       raycast_occlusion penetrating_back_faces on_surface_and_in_range field_of_view noise_and_global_map
-      noise_stream beams depth_frustum heading_crop vehicle_bodies shared_scene_index penetrating_brute_force
+      noise_stream beams depth_frustum heading_crop vehicle_bodies shared_scene_index scan_frame_matrix penetrating_brute_force
       packed_cloud fleet_threads config_validation scan_requests beam_patterns)
     find_package(Threads REQUIRED)
     target_link_libraries(scene_lidar_test PRIVATE Threads::Threads)

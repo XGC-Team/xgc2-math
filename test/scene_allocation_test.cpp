@@ -185,44 +185,47 @@ void steadyStateScans() {
     const SensorConfig::Mode modes[] = {SensorConfig::kRaycast, SensorConfig::kPenetrating,
                                         SensorConfig::kDepthFrustum};
     for (const SensorConfig::Mode mode : modes) {
-        for (const double noise : {0.0, 0.02}) {
-            for (const bool with_bodies : {false, true}) {
-                SensorConfig c;
-                c.mode = mode;
-                c.range = 9.0;
-                c.noise_std = noise;
-                c.seed = 12;
-                c.v_fov_deg = mode == SensorConfig::kPenetrating ? 180.0 : 40.0;
-                c.h_fov_deg = mode == SensorConfig::kDepthFrustum ? 90.0 : 360.0;
-                c.width = 64;
-                c.height = 48;
-                c.penetrating_heading_crop = mode == SensorConfig::kPenetrating && noise > 0.0;
-                WorldLidar lidar(c);
-                lidar.setScene(obstacles);
-                const std::vector<VehicleBody>& others = with_bodies ? bodies : no_bodies;
-                std::vector<std::uint8_t> packed;
-                std::vector<TaggedPoint> tagged;
-                BeamScan beam_scan;
-                const std::string where = "mode " + std::to_string(mode) + " noise " + std::to_string(noise) +
-                                          (with_bodies ? " with bodies" : " without bodies");
-                const auto sweep = [&] {
-                    for (const Eigen::Vector3d& position : poses) {
-                        lidar.scanInto(position, attitude, others, true, &packed);
-                        lidar.scanTaggedInto(position, attitude, others, &tagged);
-                        if (mode != SensorConfig::kPenetrating) {
-                            lidar.scanBeamsInto(position, attitude, others, &beam_scan);
+        for (auto frame : {ScanFrame::WorldAligned, ScanFrame::BodyAttached}) {
+            for (const double noise : {0.0, 0.02}) {
+                for (const bool with_bodies : {false, true}) {
+                    SensorConfig c;
+                    c.mode = mode;
+                    c.scan_frame = frame;
+                    c.range = 9.0;
+                    c.noise_std = noise;
+                    c.seed = 12;
+                    c.v_fov_deg = mode == SensorConfig::kPenetrating ? 180.0 : 40.0;
+                    c.h_fov_deg = mode == SensorConfig::kDepthFrustum ? 90.0 : 360.0;
+                    c.width = 64;
+                    c.height = 48;
+                    c.penetrating_heading_crop = mode == SensorConfig::kPenetrating && noise > 0.0;
+                    WorldLidar lidar(c);
+                    lidar.setScene(obstacles);
+                    const std::vector<VehicleBody>& others = with_bodies ? bodies : no_bodies;
+                    std::vector<std::uint8_t> packed;
+                    std::vector<TaggedPoint> tagged;
+                    BeamScan beam_scan;
+                    std::vector<std::uint8_t> wire;
+                    const std::string where = "mode " + std::to_string(mode) + " noise " + std::to_string(noise) +
+                                              (with_bodies ? " with bodies" : " without bodies");
+                    const auto sweep = [&] {
+                        for (const Eigen::Vector3d& position : poses) {
+                            lidar.scanInto(position, attitude, others, true, &packed);
+                            lidar.scanTaggedInto(position, attitude, others, &tagged);
+                            lidar.scanBeamsInto(position, attitude, others, &beam_scan, true, &packed);
+                            beam_scan.packInto(wire);
                         }
-                    }
-                };
-                sweep(); // warm-up: buffers grow to the largest scan of the sweep
-                sweep();
-                const std::size_t allocations = allocationsOf([&] {
-                    for (int repeat = 0; repeat < 3; ++repeat) {
-                        sweep();
-                    }
-                });
-                require(allocations == 0, where + ": " + std::to_string(allocations) + " allocations in steady state");
-                require(!packed.empty() || !tagged.empty() || !beam_scan.range.empty(), where + ": scans are empty");
+                    };
+                    sweep(); // warm-up: buffers grow to the largest scan of the sweep
+                    sweep();
+                    const std::size_t allocations = allocationsOf([&] {
+                        for (int repeat = 0; repeat < 3; ++repeat) {
+                            sweep();
+                        }
+                    });
+                    require(allocations == 0, where + ": " + std::to_string(allocations) + " allocations in steady state");
+                    require(!packed.empty() || !tagged.empty() || !beam_scan.range.empty(), where + ": scans are empty");
+                }
             }
         }
     }
