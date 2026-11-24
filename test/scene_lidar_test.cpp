@@ -418,7 +418,7 @@ void beamRecords() {
                         segmentCrossesInterior(b, o, o + (beams.range[i] - shrink) * beams.direction[i]) ? 1 : 0;
                 }
             } else {
-                bad_record += beams.range[i] != c.range ? 1 : 0;
+                bad_record += beams.range[i] != c.range && beams.range[i] != 0.0 ? 1 : 0;
                 if (noise == 0.0) {
                     bad_miss += std::isfinite(b.castRay(o, beams.direction[i], c.range)) ? 1 : 0;
                 }
@@ -508,6 +508,27 @@ void depthFrustum() {
     const BeamScan near_wall = lidar.scanWithBeams(o, kIdentity);
     require(std::count(near_wall.hit.begin(), near_wall.hit.end(), std::uint8_t{1}) == 0,
             "returns closer than min_range");
+    require(std::all_of(near_wall.range.begin(), near_wall.range.end(), [](double r) { return r == 0; }),
+            "a sub-minimum wall cannot clear space behind it");
+
+    c.min_range = 0.0;
+    c.noise_std = 1.0;
+    WorldLidar noisy(c);
+    noisy.setScene({Obstacle::box({0.6, 0, 0}, {1.0, 10, 10})});
+    const BeamScan measured = noisy.scanWithBeams(o, kIdentity);
+    RangeNoise reference;
+    reference.reseed(c.seed, 0, c.noise_std);
+    std::size_t rejected = 0;
+    for (std::size_t i = 0; i < measured.size(); ++i) {
+        const double distance = noisy.castRay(o, measured.direction[i], c.range) + reference();
+        if (distance <= 0.0) {
+            ++rejected;
+            require(!measured.hit[i] && measured.range[i] == 0.0, "nonpositive noisy hit cannot certify free space");
+        } else {
+            require(measured.hit[i], "positive in-range noisy hit retained");
+        }
+    }
+    require(rejected > 0 && rejected < measured.size(), "exercise both sides of the noisy near boundary");
 }
 
 void headingCrop() {

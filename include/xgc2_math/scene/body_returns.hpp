@@ -80,11 +80,12 @@ inline void mergeBodyRays(const SensorConfig& config, const std::vector<VehicleB
     validateBodyReturns(bodies);
     for (std::size_t i = 0; i < scan->size(); ++i) {
         const auto hit = nearestBody(scan->origin, scan->direction[i], config.range, bodies);
-        if (hit.vehicle_id < 0 || (scan->hit[i] && hit.range >= scan->range[i]))
+        if (hit.vehicle_id < 0 || (!scan->hit[i] && scan->range[i] == 0.0) ||
+            (scan->hit[i] && hit.range >= scan->range[i]))
             continue;
         if (hit.range < config.min_range) {
             scan->hit[i] = 0;
-            scan->range[i] = config.range;
+            scan->range[i] = 0.0;
             scan->vehicle_id[i] = -1;
         } else {
             scan->hit[i] = 1;

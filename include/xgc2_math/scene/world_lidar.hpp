@@ -316,17 +316,18 @@ class WorldLidar {
                     vehicle = b->id;
                 }
             }
-            bool hit = t != detail::kInf;
-            if (hit && noisy) {
-                t += noise_();
+            if (t == detail::kInf) {
+                sink(d, false, range, -1);
+                continue;
             }
-            if (hit && ((noisy && t <= 0.0) || t > range || t < config_.min_range)) {
-                hit = false;
+            const double measured = noisy ? t + noise_() : t;
+            if (t < config_.min_range || measured < config_.min_range ||
+                (noisy && measured <= 0.0) || measured > range) {
+                // A rejected return occluded this ray. Supply no free-space evidence.
+                sink(d, false, 0.0, -1);
+            } else {
+                sink(d, true, measured, vehicle);
             }
-            if (!hit) {
-                vehicle = -1;
-            }
-            sink(d, hit, hit ? t : range, vehicle);
         }
     }
 

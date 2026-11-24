@@ -174,12 +174,13 @@ struct VehicleBody {
     double radius = 0.3;
 };
 
-// Per-beam records of one kRaycast / kDepthFrustum scan, in beam order, as parallel arrays. The free segment of a beam
-// is [origin, origin + range * direction) only when `hit`. A scan overwrites the arrays and keeps their capacity.
+// Ordered raycast/depth rays: hit=0 at max range means no intersection; hit=0 at
+// zero range means an occluded/rejected measurement with no free-space evidence.
+// Penetrating records are sampled endpoints and have no free-segment semantics.
 struct BeamScan {
     Eigen::Vector3d origin = Eigen::Vector3d::Zero(); // world, shared by every beam of the scan
     std::vector<Eigen::Vector3d> direction;           // world, unit
-    std::vector<double> range;                        // return distance (with noise) if hit, else SensorConfig::range
+    std::vector<double> range;                        // measured distance, clear max range, or zero for an unknown ray
     std::vector<std::int32_t> vehicle_id;             // >= 0: the return is on that vehicle's body, -1: static or none
     std::vector<std::uint8_t> hit;
 
@@ -202,8 +203,12 @@ struct BeamScan {
     void push(const Eigen::Vector3d& p, int id) {
         const Eigen::Vector3d delta = p - origin;
         const double distance = delta.norm();
-        append(delta / distance, distance, true, id);
+        // At the origin the direction is arbitrary; retain one finite record per point.
+        if (distance > 0.0) append(delta / distance, distance, true, id);
+        else append(Eigen::Vector3d::UnitX(), 0.0, true, id);
     }
+    // Directions are float64 in memory and float32 on the wire. Representative
+    // unit-vector errors are ~1.7e-16 and ~2.4e-8 respectively, not upper bounds.
     void packInto(std::vector<std::uint8_t>& bytes) const {
         bytes.resize(size() * 36);
         const float x = origin.x(), y = origin.y(), z = origin.z();

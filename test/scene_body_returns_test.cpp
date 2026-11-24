@@ -36,6 +36,23 @@ int main() {
     mergeBodyRays(config, bodies, &scan);
     require(scan.hit[2] && scan.vehicle_id[2] == 7);
 
+    config.min_range = 3.0;
+    scan.range = {20, 0, 2};
+    scan.direction.assign(3, direction);
+    scan.hit = {0, 0, 1};
+    mergeBodyRays(config, bodies, &scan);
+    require(!scan.hit[0] && scan.range[0] == 0 && scan.vehicle_id[0] == -1);
+    require(!scan.hit[1] && scan.range[1] == 0);
+    require(scan.hit[2] && scan.range[2] == 2);
+    config.min_range = 0;
+    mergeBodyRays(config, bodies, &scan);
+    require(!scan.hit[0] && scan.range[0] == 0);
+    BeamScan coincident;
+    coincident.push(coincident.origin, 42);
+    require(coincident.size() == 1 && coincident.range[0] == 0 && coincident.hit[0] &&
+            coincident.direction[0].allFinite() && coincident.point(0) == coincident.origin &&
+            coincident.vehicle_id[0] == 42);
+
     config.mode = SensorConfig::kPenetrating;
     config.h_fov_deg = 120;
     config.v_fov_deg = 45;

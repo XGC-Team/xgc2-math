@@ -63,7 +63,8 @@ inline void validateGpuSensorMetadata(const SensorMetadata& m) {
     }
     const float near = static_cast<float>(m.min_range_m), far = static_cast<float>(m.range_m);
     const float spacing = static_cast<float>(m.point_cover_spacing_m);
-    if (!std::isfinite(near) || !std::isfinite(far) || near <= 0 || far <= near || !std::isfinite(spacing) ||
+    const bool invalid_near = m.min_range_m != 0.0 && near <= 0.0f;
+    if (!std::isfinite(near) || !std::isfinite(far) || invalid_near || far <= near || !std::isfinite(spacing) ||
         spacing <= 0 || !std::isfinite(m.publish_rate_hz) || m.publish_rate_hz <= 0 ||
         m.publish_rate_hz > std::numeric_limits<int>::max() || m.h_res <= 0 || m.v_res <= 0 ||
         !std::isfinite(m.h_fov_deg) || !std::isfinite(m.v_fov_deg) || m.h_fov_deg <= 0 || m.h_fov_deg > 360 ||
@@ -75,10 +76,11 @@ inline void validateGpuSensorMetadata(const SensorMetadata& m) {
     if (!std::isfinite(h_step) || h_step <= 0 || !std::isfinite(v_step) || v_step <= 0) {
         throw std::invalid_argument("finite positive GPU horizontal and vertical angular steps required");
     }
-    // Original shader asin(cover_dis/depth), with depth >= near.
+    // Retain the positive near-plane coverage contract. A zero near plane uses saturated point coverage.
     const float shader_cover = 0.55f * 1.7321f * spacing;
     const float host_cover = static_cast<float>(0.55 * 1.7321 * spacing);
-    if (!std::isfinite(shader_cover) || !std::isfinite(host_cover) || shader_cover > near || host_cover > near) {
+    if (!std::isfinite(shader_cover) || !std::isfinite(host_cover) ||
+        (near > 0 && (shader_cover > near || host_cover > near))) {
         throw std::invalid_argument("original GPU point-cover/near ratio must be <=1 for asin");
     }
     if (m.frame_id.empty() || (m.stamp_policy != "zero" && m.stamp_policy != "pose") ||

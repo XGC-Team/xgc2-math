@@ -405,10 +405,14 @@ void sensorMetadata() {
             "range at near");
     require(gpu_refused(
                 [](SensorMetadata* m) {
-                    m->min_range_m = 0;
+                    m->min_range_m = -0.1;
                 },
                 "range/spacing/rate"),
-            "zero near");
+            "negative near");
+    for (const double underflow : {-1e-100, 1e-100}) {
+        require(gpu_refused([underflow](SensorMetadata* m) { m->min_range_m = underflow; }, "range/spacing/rate"),
+                "a nonzero near distance must be positive and representable on the GPU");
+    }
     require(gpu_refused(
                 [](SensorMetadata* m) {
                     m->publish_rate_hz = 0;
