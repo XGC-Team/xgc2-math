@@ -155,6 +155,10 @@ if(XGC2_MATH_BUILD_TESTING)
     target_link_libraries(smc_tracking_test PRIVATE xgc2_math::control)
     add_test(NAME smc_tracking_test COMMAND smc_tracking_test)
 
+    add_executable(dfbc_geometric_controller_test test/dfbc_geometric_controller_test.cpp)
+    target_link_libraries(dfbc_geometric_controller_test PRIVATE xgc2_math::control xgc2_math::trajectory)
+    add_test(NAME dfbc_geometric_controller_test COMMAND dfbc_geometric_controller_test)
+
     # Keep these checks active in all build types. The test implementations use
     # explicit require/throw checks rather than the NDEBUG-controlled assert.
     add_executable(implicit_wheel_contact_test test/implicit_wheel_contact_test.cpp)

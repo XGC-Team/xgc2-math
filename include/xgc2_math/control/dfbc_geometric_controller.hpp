@@ -28,6 +28,10 @@ struct DfbcGeometricConfig {
     Eigen::Vector3d acceleration_correction_gain{Eigen::Vector3d::Zero()};
     Eigen::Vector3d acceleration_correction_limit{Eigen::Vector3d::Zero()};
     double acceleration_correction_filter_tau{0.0};
+    Eigen::Vector3d velocity_integral_gain{Eigen::Vector3d::Zero()};
+    Eigen::Vector3d velocity_integral_limit{Eigen::Vector3d::Zero()};
+    double max_horizontal_acceleration{0.0};
+    double max_vertical_acceleration{0.0};
 };
 
 struct DfbcGeometricInput {
@@ -54,6 +58,7 @@ struct DfbcGeometricOutput {
     Eigen::Vector3d acceleration_error{Eigen::Vector3d::Zero()};
     Eigen::Vector3d acceleration_correction{Eigen::Vector3d::Zero()};
     bool acceleration_correction_active{false};
+    Eigen::Vector3d velocity_integral{Eigen::Vector3d::Zero()};
 };
 
 class DfbcGeometricController final {
@@ -70,10 +75,12 @@ class DfbcGeometricController final {
     void reset() {
         filtered_acceleration_error_.setZero();
         has_filtered_acceleration_error_ = false;
+        velocity_integral_.setZero();
     }
 
     DfbcGeometricOutput compute(const DfbcGeometricInput& input) {
         DfbcGeometricOutput output;
+        output.velocity_integral = velocity_integral_;
         if (!finiteState(input.current) || !trajectory::TrajectoryValidator3::finite(input.reference)) {
             return output;
         }
@@ -93,26 +100,156 @@ class DfbcGeometricController final {
         output.corrected_acceleration = accel_cmd;
         output.measured_acceleration = input.measured_acceleration;
 
-        if (config_.acceleration_correction_enabled && input.has_measured_acceleration &&
-            input.measured_acceleration.array().isFinite().all()) {
-            const Eigen::Vector3d raw_error = accel_cmd - input.measured_acceleration;
-            if (raw_error.array().isFinite().all()) {
-                const double dt = std::max(0.0, input.dt);
-                const double tau = std::max(0.0, config_.acceleration_correction_filter_tau);
-                const double alpha = tau > 1.0e-9 ? clampScalar(dt / (tau + dt), 0.0, 1.0) : 1.0;
-                if (!has_filtered_acceleration_error_) {
-                    filtered_acceleration_error_.setZero();
-                    has_filtered_acceleration_error_ = true;
+        Eigen::Vector3d next_filtered_acceleration_error = filtered_acceleration_error_;
+        bool next_has_filtered_acceleration_error = has_filtered_acceleration_error_;
+        if (config_.acceleration_correction_enabled) {
+            if (input.has_measured_acceleration && input.measured_acceleration.array().isFinite().all()) {
+                const Eigen::Vector3d raw_error = accel_cmd - input.measured_acceleration;
+                if (raw_error.array().isFinite().all()) {
+                    const double dt = (std::isfinite(input.dt) && input.dt > 0.0) ? input.dt : 0.0;
+                    const double tau = std::max(0.0, config_.acceleration_correction_filter_tau);
+                    const double alpha = tau > 1.0e-9 ? clampScalar(dt / (tau + dt), 0.0, 1.0) : 1.0;
+                    if (!next_has_filtered_acceleration_error) {
+                        next_filtered_acceleration_error.setZero();
+                        next_has_filtered_acceleration_error = true;
+                    }
+                    next_filtered_acceleration_error += alpha * (raw_error - next_filtered_acceleration_error);
+                    output.acceleration_error = next_filtered_acceleration_error;
+                    output.acceleration_correction =
+                        config_.acceleration_correction_gain.cwiseProduct(output.acceleration_error);
+                    output.acceleration_correction =
+                        clampVector(output.acceleration_correction, config_.acceleration_correction_limit);
+                    output.acceleration_correction_active = true;
+                } else {
+                    next_filtered_acceleration_error.setZero();
+                    next_has_filtered_acceleration_error = false;
                 }
-                filtered_acceleration_error_ += alpha * (raw_error - filtered_acceleration_error_);
-                output.acceleration_error = filtered_acceleration_error_;
-                output.acceleration_correction =
-                    config_.acceleration_correction_gain.cwiseProduct(output.acceleration_error);
-                output.acceleration_correction =
-                    clampVector(output.acceleration_correction, config_.acceleration_correction_limit);
-                output.corrected_acceleration = accel_cmd + output.acceleration_correction;
-                output.acceleration_correction_active = true;
+            } else {
+                // On IMU acceleration dropout, omit acceleration correction and reset its LPF
+                // so reacquisition starts cleanly, while retaining velocity_integral_.
+                next_filtered_acceleration_error.setZero();
+                next_has_filtered_acceleration_error = false;
             }
+        }
+
+        const double integral_dt = (std::isfinite(input.dt) && input.dt > 0.0) ? std::min(input.dt, 0.2) : 0.0;
+        Eigen::Vector3d candidate_integral = velocity_integral_;
+        Eigen::Vector3d integral_delta = Eigen::Vector3d::Zero();
+        bool axis_enabled[3] = {false, false, false};
+        for (int i = 0; i < 3; ++i) {
+            const double ki = config_.velocity_integral_gain[i];
+            const double lim = config_.velocity_integral_limit[i];
+            if (!std::isfinite(ki) || !std::isfinite(lim) || ki <= 0.0 || lim <= 0.0) {
+                candidate_integral[i] = 0.0;
+                continue;
+            }
+            axis_enabled[i] = true;
+            candidate_integral[i] = clampScalar(candidate_integral[i], -lim, lim);
+            if (integral_dt > 0.0) {
+                const double lambda = kv[i] > 1.0e-9 ? (kp[i] / kv[i]) : 0.0;
+                const double delta =
+                    ki * (output.velocity_error[i] + lambda * output.position_error[i]) * integral_dt;
+                if (std::isfinite(delta)) {
+                    integral_delta[i] =
+                        clampScalar(delta, -lim - candidate_integral[i], lim - candidate_integral[i]);
+                }
+            }
+        }
+        const bool any_integral_enabled = axis_enabled[0] || axis_enabled[1] || axis_enabled[2];
+        if (any_integral_enabled) {
+            // Current-tick directional anti-windup against provisional total acceleration before this tick's step.
+            const Eigen::Vector3d a_prov = accel_cmd + candidate_integral + output.acceleration_correction;
+            if (std::isfinite(config_.max_horizontal_acceleration) && config_.max_horizontal_acceleration > 0.0 &&
+                (axis_enabled[0] || axis_enabled[1])) {
+                const double max_xy = config_.max_horizontal_acceleration;
+                const Eigen::Vector2d a_prov_xy = a_prov.head<2>();
+                const double a_prov_xy_norm = a_prov_xy.norm();
+                if (std::isfinite(a_prov_xy_norm)) {
+                    if (a_prov_xy_norm >= max_xy - 1.0e-12 && a_prov_xy_norm > 1.0e-12) {
+                        if (axis_enabled[0] && axis_enabled[1]) {
+                            const Eigen::Vector2d dir = a_prov_xy / a_prov_xy_norm;
+                            const double radial = dir.dot(integral_delta.head<2>());
+                            if (radial > 0.0) {
+                                integral_delta.head<2>() -= radial * dir;
+                                double scale = 1.0;
+                                for (int i = 0; i < 2; ++i) {
+                                    const double lim = config_.velocity_integral_limit[i];
+                                    const double lo = -lim - candidate_integral[i];
+                                    const double hi = lim - candidate_integral[i];
+                                    if (integral_delta[i] > hi) {
+                                        scale = std::min(scale, std::max(0.0, hi / integral_delta[i]));
+                                    } else if (integral_delta[i] < lo) {
+                                        scale = std::min(scale, std::max(0.0, lo / integral_delta[i]));
+                                    }
+                                }
+                                integral_delta.head<2>() *= scale;
+                            }
+                        } else {
+                            const int axis = axis_enabled[0] ? 0 : 1;
+                            if (a_prov[axis] * integral_delta[axis] > 0.0) {
+                                integral_delta[axis] = 0.0;
+                            }
+                        }
+                    } else {
+                        const Eigen::Vector2d du_xy = integral_delta.head<2>();
+                        const double post_norm = (a_prov_xy + du_xy).norm();
+                        const double du_sq = du_xy.squaredNorm();
+                        if (std::isfinite(post_norm) && post_norm > max_xy && du_sq > 1.0e-24) {
+                            const double b = a_prov_xy.dot(du_xy);
+                            const double c = a_prov_xy_norm * a_prov_xy_norm - max_xy * max_xy;
+                            const double disc = std::max(0.0, b * b - du_sq * c);
+                            const double scale = clampScalar((-b + std::sqrt(disc)) / du_sq, 0.0, 1.0);
+                            integral_delta.head<2>() *= scale;
+                        }
+                    }
+                }
+            }
+            if (std::isfinite(config_.max_vertical_acceleration) && config_.max_vertical_acceleration > 0.0 &&
+                axis_enabled[2]) {
+                const double max_z = config_.max_vertical_acceleration;
+                if (a_prov.z() >= max_z - 1.0e-12) {
+                    if (integral_delta.z() > 0.0) {
+                        integral_delta.z() = 0.0;
+                    }
+                } else if (a_prov.z() <= -max_z + 1.0e-12) {
+                    if (integral_delta.z() < 0.0) {
+                        integral_delta.z() = 0.0;
+                    }
+                } else {
+                    const double next_z = a_prov.z() + integral_delta.z();
+                    if (next_z > max_z) {
+                        integral_delta.z() = max_z - a_prov.z();
+                    } else if (next_z < -max_z) {
+                        integral_delta.z() = -max_z - a_prov.z();
+                    }
+                }
+            }
+            for (int i = 0; i < 3; ++i) {
+                if (!axis_enabled[i]) {
+                    candidate_integral[i] = 0.0;
+                    continue;
+                }
+                const double lim = config_.velocity_integral_limit[i];
+                candidate_integral[i] = clampScalar(candidate_integral[i] + integral_delta[i], -lim, lim);
+            }
+        }
+
+        if (any_integral_enabled) {
+            output.corrected_acceleration += candidate_integral;
+        }
+        if (output.acceleration_correction_active) {
+            output.corrected_acceleration += output.acceleration_correction;
+        }
+        if (std::isfinite(config_.max_horizontal_acceleration) && config_.max_horizontal_acceleration > 0.0) {
+            const double xy_norm = output.corrected_acceleration.head<2>().norm();
+            if (std::isfinite(xy_norm) && xy_norm > config_.max_horizontal_acceleration) {
+                output.corrected_acceleration.head<2>() *= (config_.max_horizontal_acceleration / xy_norm);
+            }
+        }
+        if (std::isfinite(config_.max_vertical_acceleration) && config_.max_vertical_acceleration > 0.0) {
+            output.corrected_acceleration.z() =
+                clampScalar(output.corrected_acceleration.z(), -config_.max_vertical_acceleration,
+                            config_.max_vertical_acceleration);
         }
 
         const Eigen::Vector3d thrust_vector =
@@ -155,6 +292,12 @@ class DfbcGeometricController final {
         }
 
         output.success = output.body_rate_command.array().isFinite().all() && std::isfinite(output.specific_thrust);
+        if (output.success) {
+            filtered_acceleration_error_ = next_filtered_acceleration_error;
+            has_filtered_acceleration_error_ = next_has_filtered_acceleration_error;
+            velocity_integral_ = candidate_integral;
+            output.velocity_integral = candidate_integral;
+        }
         return output;
     }
 
@@ -201,6 +344,7 @@ class DfbcGeometricController final {
     DfbcGeometricConfig config_{};
     Eigen::Vector3d filtered_acceleration_error_{Eigen::Vector3d::Zero()};
     bool has_filtered_acceleration_error_{false};
+    Eigen::Vector3d velocity_integral_{Eigen::Vector3d::Zero()};
 };
 
 } // namespace xgc2_math::control
